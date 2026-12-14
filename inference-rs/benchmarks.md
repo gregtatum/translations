@@ -1,6 +1,6 @@
 # Implementation methodology and benchmarks
 
-This document covers how `fxtranslate` was built and how it performs. It's background for the curious, not required reading to use the engine — for that, see [`crates/fxtranslate/README.md`](./crates/fxtranslate/README.md).
+This document covers how `fxtranslate` was built and how it performs.
 
 ## Implementation methodology
 
