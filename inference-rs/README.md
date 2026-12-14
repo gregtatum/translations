@@ -47,6 +47,7 @@ Every top-level entry in this directory:
 | `architecture.md` | The model itself: why the decoder is an SSRU and not a Transformer decoder, and which `model.yml` keys lie. |
 | `gemm-backends.md` | The int8 GEMM backends, and where their numbers can legitimately diverge. |
 | `pivot-translations.md` | How pairs with no direct model (`es → fr`) route through a hub language. |
+| `benchmarks.md` | How this project was built (AI-assisted, oracle-validated), and the throughput/memory benchmarks against native marian and Firefox's wasm engine. |
 | `Taskfile.yml` | Every task, included by the repo-root Taskfile under the `rs:` namespace. |
 | `CHANGELOG.md` | Release history. |
 

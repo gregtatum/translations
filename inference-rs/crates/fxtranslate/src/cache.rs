@@ -111,9 +111,13 @@ mod storage {
     /// when the pair ships a shortlist.
     #[derive(Clone, Debug)]
     pub struct ModelFiles {
+        /// The marian `.bin` model — the first argument to [`Engine::load`](crate::engine::Engine::load).
         pub model: PathBuf,
+        /// Source-language SentencePiece vocab. Equal to `trg_vocab` for shared-vocab pairs.
         pub src_vocab: PathBuf,
+        /// Target-language SentencePiece vocab. Equal to `src_vocab` for shared-vocab pairs.
         pub trg_vocab: PathBuf,
+        /// The lexical shortlist, when the pair ships one.
         pub lex: Option<PathBuf>,
     }
 
