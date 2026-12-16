@@ -9,8 +9,9 @@
 //! Three implementations behind one surface (`PreparedB::{new, matmul, read_row}`
 //! + `backend`), selected at compile time in this precedence:
 //! 1. **`gemmology_simd`** — the vendored gemmology SIMD kernel via FFI
-//!    (`src/gemmology_shim.cpp`), for native aarch64 (i8mm) / x86_64 (AVX2), when
-//!    `build.rs` could build the shim.
+//!    (`src/gemmology_shim.cpp`), for native aarch64 (i8mm, or plain NEON on CPUs
+//!    without i8mm, picked at run time) / x86_64 (AVX2), when `build.rs` could
+//!    build the shim.
 //! 2. **wasm SIMD128** — a pure-Rust kernel (`core::arch::wasm32`, `dot_i16x8_s`),
 //!    when the target is `wasm32` built with `+simd128` and gemmology is not live.
 //! 3. **scalar stub** — otherwise; [`PreparedB::new`] always returns `None`, so
@@ -18,8 +19,14 @@
 
 #[cfg(gemmology_simd)]
 mod imp {
-    use std::os::raw::{c_char, c_void};
+    #[cfg(not(fxt_aarch64_dispatch))]
+    use std::os::raw::c_char;
+    use std::os::raw::c_void;
 
+    #[cfg(fxt_aarch64_dispatch)]
+    use dispatch::*;
+
+    #[cfg(not(fxt_aarch64_dispatch))]
     extern "C" {
         fn gemmology_prepare_b(b_transposed: *const i8, n: usize, k: usize) -> *mut c_void;
         fn gemmology_free_b(handle: *mut c_void);
@@ -35,6 +42,62 @@ mod imp {
         fn gemmology_read_row(handle: *const c_void, id: usize, out: *mut i8);
         fn gemmology_backend_name() -> *const c_char;
         fn gemmology_gemm_threads() -> usize;
+    }
+
+    /// aarch64: two copies of the shim (build.rs), i8mm and plain NEON. Each
+    /// entry point goes to the i8mm copy when the CPU has i8mm, else to NEON;
+    /// decided once. `FXT_GEMM_AARCH64_ARCH=neon64` forces NEON (to compare the
+    /// two on one machine); i8mm cannot be forced.
+    #[cfg(fxt_aarch64_dispatch)]
+    mod dispatch {
+        use std::os::raw::{c_char, c_void};
+
+        fn use_i8mm() -> bool {
+            static I8MM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *I8MM.get_or_init(|| {
+                std::arch::is_aarch64_feature_detected!("i8mm")
+                    && std::env::var("FXT_GEMM_AARCH64_ARCH").as_deref() != Ok("neon64")
+            })
+        }
+
+        macro_rules! entry_points {
+            ($(fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
+                mod i8mm {
+                    use std::os::raw::{c_char, c_void};
+                    extern "C" {
+                        $(#[link_name = concat!(stringify!($name), "_i8mm")]
+                        pub fn $name($($arg: $ty),*) $(-> $ret)?;)*
+                    }
+                }
+                mod neon64 {
+                    use std::os::raw::{c_char, c_void};
+                    extern "C" {
+                        $(#[link_name = concat!(stringify!($name), "_neon64")]
+                        pub fn $name($($arg: $ty),*) $(-> $ret)?;)*
+                    }
+                }
+                $(pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+                    if use_i8mm() { i8mm::$name($($arg),*) } else { neon64::$name($($arg),*) }
+                })*
+            };
+        }
+
+        entry_points! {
+            fn gemmology_prepare_b(b_transposed: *const i8, n: usize, k: usize) -> *mut c_void;
+            fn gemmology_free_b(handle: *mut c_void);
+            fn gemmology_multiply(
+                handle: *mut c_void,
+                a: *const u8,
+                m: usize,
+                unquant: f32,
+                bias: *const f32,
+                out: *mut f32
+            );
+            fn gemmology_prepared_bytes() -> usize;
+            fn gemmology_read_row(handle: *const c_void, id: usize, out: *mut i8);
+            fn gemmology_backend_name() -> *const c_char;
+            fn gemmology_gemm_threads() -> usize;
+        }
     }
 
     /// Cores the intra-op GEMM pool will use (feature `gemm-threads` +

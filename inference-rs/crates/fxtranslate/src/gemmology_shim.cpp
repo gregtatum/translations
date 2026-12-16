@@ -49,6 +49,9 @@ namespace {
 // to the scalar kernel), so the #error only fires on a build.rs/arch mismatch.
 #if defined(FXT_GEMM_I8MM)
 using Arch = xsimd::i8mm<xsimd::neon64>;
+#elif defined(FXT_GEMM_NEON64)
+// Plain NEON, for aarch64 CPUs without i8mm (picked at run time in gemm.rs).
+using Arch = xsimd::neon64;
 #elif defined(FXT_GEMM_AVX2)
 using Arch = xsimd::avx2;
 #else
@@ -209,11 +212,24 @@ constexpr size_t kParallelMinWork = size_t{1} << 22;  // ~4.2M MACs
 
 }  // namespace
 
+// On aarch64 build.rs compiles this file twice (i8mm and plain NEON) and gives
+// each copy's entry points a suffix (`gemmology_multiply_i8mm`, ...), so gemm.rs
+// can pick one at run time. Without FXT_SYM_SUFFIX the names are unchanged.
+#ifndef FXT_SYM_SUFFIX
+#define FXT_SYM_SUFFIX
+#endif
+#define FXT_CAT_(a, b) a##b
+#define FXT_CAT(a, b) FXT_CAT_(a, b)
+#define FXT_SYM(n) FXT_CAT(n, FXT_SYM_SUFFIX)
+// The entry points stay visible when the copy is built with
+// -fvisibility=hidden; everything else in it is hidden (see build.rs).
+#define FXT_EXPORT __attribute__((visibility("default")))
+
 extern "C" {
 
 // Prepare a logical transposed int8 weight [n, k] (w[col*k + kk]) into
 // gemmology's layout. Returns null if k is not a multiple of 16.
-void *gemmology_prepare_b(const int8_t *b_transposed, size_t n, size_t k) {
+FXT_EXPORT void *FXT_SYM(gemmology_prepare_b)(const int8_t *b_transposed, size_t n, size_t k) {
   if (k % kRegElems != 0) return nullptr;
   const size_t n_pad = round_up(n, kColStride);
 
@@ -232,7 +248,7 @@ void *gemmology_prepare_b(const int8_t *b_transposed, size_t n, size_t k) {
   return new PreparedB{packed, n, n_pad, k};
 }
 
-void gemmology_free_b(void *handle) {
+FXT_EXPORT void FXT_SYM(gemmology_free_b)(void *handle) {
   if (!handle) return;
   PreparedB *h = static_cast<PreparedB *>(handle);
   g_prepared_bytes.fetch_sub(h->n_pad * h->k, std::memory_order_relaxed);
@@ -241,14 +257,14 @@ void gemmology_free_b(void *handle) {
 }
 
 // Total retained bytes of prepared-B weight buffers (persistent C++ allocations).
-size_t gemmology_prepared_bytes() {
+FXT_EXPORT size_t FXT_SYM(gemmology_prepared_bytes)() {
   return g_prepared_bytes.load(std::memory_order_relaxed);
 }
 
 // Number of cores the intra-op GEMM pool will use (feature `gemm-threads` +
 // FXT_GEMM_THREADS). 1 means the pool is inert (sequential); 0 means the feature
 // wasn't compiled in. Lets the harness report which mode is live.
-size_t gemmology_gemm_threads() {
+FXT_EXPORT size_t FXT_SYM(gemmology_gemm_threads)() {
 #ifdef FXT_GEMM_THREADS
   return GemmPool::instance().size();
 #else
@@ -260,7 +276,7 @@ size_t gemmology_gemm_threads() {
 // from the arch actually instantiated above, so the Rust side (and CI) can prove
 // which SIMD kernel is live rather than trusting it didn't silently fall back to
 // scalar. Returns a static string; never null.
-const char *gemmology_backend_name() { return Arch::name(); }
+FXT_EXPORT const char *FXT_SYM(gemmology_backend_name)() { return Arch::name(); }
 
 // Read logical row `id` (0 <= id < n) of the packed weight back into `out`
 // (length k), inverting PrepareBQuantizedTransposed. That pack is a pure
@@ -270,7 +286,7 @@ const char *gemmology_backend_name() { return Arch::name(); }
 // and each register is kRegElems contiguous channels — so a row is k/kRegElems
 // contiguous kRegElems-byte copies. Lets the caller drop the raw int8 copy and
 // serve embedding lookups out of this one packed buffer.
-void gemmology_read_row(const void *handle, size_t id, int8_t *out) {
+FXT_EXPORT void FXT_SYM(gemmology_read_row)(const void *handle, size_t id, int8_t *out) {
   const PreparedB *h = static_cast<const PreparedB *>(handle);
   const size_t kblocks = h->k / kRegElems;
   const size_t row_block = id / kColStride;
@@ -285,7 +301,7 @@ void gemmology_read_row(const void *handle, size_t id, int8_t *out) {
 // (row-major), `bias` is the prepared bias of length n, `out` is [m, n]
 // row-major. All caller buffers may be unaligned; the shim stages aligned
 // copies as gemmology requires aligned SIMD access.
-void gemmology_multiply(void *handle, const uint8_t *a, size_t m, float unquant,
+FXT_EXPORT void FXT_SYM(gemmology_multiply)(void *handle, const uint8_t *a, size_t m, float unquant,
                         const float *bias, float *out) {
   const PreparedB *h = static_cast<const PreparedB *>(handle);
   const size_t k = h->k, n = h->n, n_pad = h->n_pad;

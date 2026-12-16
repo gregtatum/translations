@@ -22,6 +22,7 @@ fn main() {
     // wasm SIMD128 kernel (wasm32 target built with `+simd128`). Keeping them under
     // one cfg means the call sites don't fork per-backend.
     println!("cargo::rustc-check-cfg=cfg(fast_gemm)");
+    println!("cargo::rustc-check-cfg=cfg(fxt_aarch64_dispatch)");
     println!("cargo:rerun-if-env-changed=FXTRANSLATE_REQUIRE_SIMD");
 
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -60,8 +61,8 @@ fn main() {
     // define selects the `Arch` in the shim (see gemmology_shim.cpp). Targets not
     // listed here have no wired kernel and fall back to the scalar path.
     let (arch_define, arch_flag) = match arch.as_str() {
-        // -march=armv8.4-a+i8mm enables __ARM_FEATURE_MATMUL_INT8 (usdot).
-        "aarch64" => ("FXT_GEMM_I8MM", "-march=armv8.4-a+i8mm"),
+        // Built twice, i8mm and plain NEON, by `build_aarch64` below.
+        "aarch64" => ("FXT_GEMM_I8MM", "-march=armv8-a+i8mm"),
         // AVX2 baseline: runs on every x86-64-v2+ CPU. The exact VNNI kernels
         // behind CPUID dispatch are a possible follow-up.
         "x86_64" => ("FXT_GEMM_AVX2", "-mavx2"),
@@ -93,6 +94,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GEMMOLOGY_DIR");
     println!("cargo:rerun-if-env-changed=XSIMD_INCLUDE_DIR");
 
+    if arch == "aarch64" {
+        match build_aarch64(&gemmology, &xsimd) {
+            Ok(()) => {
+                println!("cargo::rustc-cfg=gemmology_simd");
+                println!("cargo::rustc-cfg=fast_gemm");
+                println!("cargo::rustc-cfg=fxt_aarch64_dispatch");
+            }
+            Err(e) => bail(e),
+        }
+        return;
+    }
+
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -118,4 +131,86 @@ fn main() {
         }
         Err(e) => bail(format!("gemmology C++ build failed ({e})")),
     }
+}
+
+/// aarch64: the shim twice, i8mm (`usdot`) and plain NEON, which every aarch64
+/// CPU has; gemm.rs picks one at run time by `is_aarch64_feature_detected!`.
+/// A single i8mm build dies with SIGILL on the first multiply on CPUs without
+/// i8mm (Cortex-A72/A76, so Raspberry Pi 4 and 5, Neoverse N1, Apple M1).
+/// The i8mm copy is built for Armv8-A plus i8mm only, which is exactly what
+/// the run time check proves. Each copy is compiled with hidden visibility and,
+/// on ELF, `objcopy --localize-hidden`, so the linker cannot merge the two
+/// copies' identically named inline functions and hand the NEON path a body
+/// built with i8mm; only the seven suffixed entry points stay global.
+fn build_aarch64(gemmology: &std::path::Path, xsimd: &std::path::Path) -> Result<(), String> {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let elf = !matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos" | "ios" | "tvos" | "watchos" | "visionos")
+    );
+    println!("cargo:rerun-if-env-changed=OBJCOPY");
+    for (name, define, flag) in [
+        ("i8mm", "FXT_GEMM_I8MM", "-march=armv8-a+i8mm"),
+        ("neon64", "FXT_GEMM_NEON64", "-march=armv8-a"),
+    ] {
+        let mut build = cc::Build::new();
+        build
+            .cpp(true)
+            .std("c++17")
+            .flag(flag)
+            .flag("-fvisibility=hidden")
+            .flag("-fvisibility-inlines-hidden")
+            .define(define, None)
+            .define("FXT_SYM_SUFFIX", format!("_{name}").as_str())
+            .opt_level(3)
+            .include(gemmology)
+            .include(xsimd)
+            .out_dir(out_dir.join(format!("shim-{name}")))
+            .file("src/gemmology_shim.cpp");
+        if std::env::var_os("CARGO_FEATURE_GEMM_THREADS").is_some() {
+            build.define("FXT_GEMM_THREADS", None);
+        }
+        let objs = build
+            .try_compile_intermediates()
+            .map_err(|e| format!("gemmology C++ build ({name}) failed ({e})"))?;
+        if elf {
+            for o in &objs {
+                // $OBJCOPY, the host's objcopy, then llvm-objcopy (cross builds).
+                let tools = std::env::var("OBJCOPY")
+                    .into_iter()
+                    .chain(["objcopy".into(), "llvm-objcopy".into()]);
+                let ok = tools.into_iter().any(|tool: String| {
+                    std::process::Command::new(tool)
+                        .arg("--localize-hidden")
+                        .arg(o)
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                });
+                if !ok {
+                    return Err(format!(
+                        "objcopy --localize-hidden failed on {}",
+                        o.display()
+                    ));
+                }
+            }
+        }
+        let lib = out_dir.join(format!("libgemmology_shim_{name}.a"));
+        let _ = std::fs::remove_file(&lib);
+        let status = build
+            .get_archiver()
+            .arg("crs")
+            .arg(&lib)
+            .args(&objs)
+            .status()
+            .map_err(|e| format!("ar failed ({e})"))?;
+        if !status.success() {
+            return Err(format!("ar failed on {}", lib.display()));
+        }
+        println!("cargo:rustc-link-lib=static=gemmology_shim_{name}");
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    let stdlib = if elf { "stdc++" } else { "c++" };
+    println!("cargo:rustc-link-lib=dylib={stdlib}");
+    Ok(())
 }
